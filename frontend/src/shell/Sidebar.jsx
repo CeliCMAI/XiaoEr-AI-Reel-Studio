@@ -7,27 +7,18 @@ import { useMetrics, useOverview } from "../lib/live.js";
 import { WATERMARK } from "../lib/watermark.js";
 import { AppIcon } from "./icons.js";
 
+// The XiaoEr AI logo (a copy of the brand image in public/), in place of the old purple mark
 export function BrandMark({ size = 34 }) {
   return (
-    <svg
+    <img
       className="brand-mark"
+      src="/logo_xiaoer_ai_reel_studio_full.png"
       width={size}
       height={size}
-      viewBox="0 0 34 34"
+      alt=""
       aria-hidden="true"
-    >
-      <rect width="34" height="34" rx="9" fill="#7C3AED" />
-      <path
-        d="M13 10.2v13.6a1 1 0 0 0 1.5.86l11-6.8a1 1 0 0 0 0-1.72l-11-6.8a1 1 0 0 0-1.5.86Z"
-        fill="#FFFFFF"
-      />
-      <path
-        d="M8 11.5v11"
-        stroke="#C4B5FD"
-        strokeWidth="2.4"
-        strokeLinecap="round"
-      />
-    </svg>
+      style={{ borderRadius: 9 }}
+    />
   );
 }
 

@@ -100,7 +100,7 @@ class MainForm : Form
         label.TextAlign = ContentAlignment.MiddleCenter;
         label.ForeColor = Color.White;
         label.Font = new Font("Segoe UI", 12f);
-        label.Text = "Starting XiaoEr... The first start can take a minute.\n\nកំពុងបើក XiaoEr... ការបើកលើកដំបូងអាចចំណាយពេលមួយនាទី។";
+        label.Text = "Loading XiaoEr AI...\n\nThe first start can take a minute.";
         Controls.Add(label);
 
         var menu = new ContextMenuStrip();
