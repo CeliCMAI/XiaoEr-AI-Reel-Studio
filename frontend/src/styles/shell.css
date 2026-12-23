@@ -261,7 +261,7 @@ h4 {
   border-radius: inherit;
   height: 100%;
   background: var(--accent);
-  transition: width 0.4s;
+  transition: width 0.4s var(--ease-out);
 }
 .meter-bar i.warn {
   background: var(--warning);

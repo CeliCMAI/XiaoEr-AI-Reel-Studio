@@ -389,7 +389,7 @@ optgroup {
     opacity 400ms ease;
 }
 .page {
-  transition: opacity 180ms ease;
+  transition: opacity 180ms var(--ease-out);
 }
 @starting-style {
   .page {
