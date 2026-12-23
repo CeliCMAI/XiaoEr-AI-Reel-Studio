@@ -1,0 +1,395 @@
+"""Low-memory loaders for VoxCPM2: ``load_model`` (CPU) and ``load_model_cuda`` (4 GB NVIDIA cards). Experimental, not
+part of the official package.
+
+Why: the official ``VoxCPM2Model.from_local`` builds the whole 2.3B-parameter model in float32 (~9 GB),
+converts it to bf16 and then reads the full 4.6 GB checkpoint, so it needs ~10+ GB at peak.
+
+How: the model is built from the official classes with every ``nn.Linear``/``nn.Embedding`` weight on the
+``meta`` device (no memory), then filled one tensor at a time from the memory-mapped safetensors file.
+Large linear layers become dynamic int8 (per-channel weights, PyTorch ``quantize_dynamic`` kernels);
+small ones stay float32; the token embedding stays bf16 (cast to float32 on lookup).
+Activations and KV caches run in float32. Peak RAM ≈ the int8 model (~2.5 GB) + one layer + caches.
+
+Quality may differ from the official bf16 model: measure before relying on it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import mmap
+import os
+import sys
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+QUANT_MIN = int(os.getenv("VOXCPM_QUANT_MIN", "1000000"))  # linear layers with >= this many weights -> int8
+# Which large linear layers become int8; the other large ones stay bf16 (computed in float32).
+# int8-lm: only the two language models (diffusion decoder + local encoder in bf16)   <- default
+# int8:    also the local encoder and the diffusion decoder (smallest, but see PROGRESS: output was noise)
+# Large layers to keep in float32 instead of bf16. Measured on i5-13500H (4 vCPU): diffusion decoder in
+# float32 = RTF ~7-9.5 at ~5.05 GB RSS; in bf16 (default) = RTF ~10 at ~4.3 GB. Its int8 version produced noise.
+# Faster but more RAM: VOXCPM_FP32_SCOPES=feat_decoder.
+FP32_SCOPES = tuple(x for x in os.getenv("VOXCPM_FP32_SCOPES", "").split(",") if x)
+QUANT_SCOPES = {
+    "int8": ("base_lm.", "residual_lm.", "feat_encoder.", "feat_decoder."),
+    "int8-lm": ("base_lm.", "residual_lm."),
+    # bf16: no int8. Best on Windows, where the onednn int8 layers take 2.3 times their size (measured) and save nothing
+    "bf16": (),
+}
+
+
+class BF16Linear(nn.Module):
+    """Linear layer stored and computed in bf16 (half of float32); float32 in/out."""
+
+    def __init__(self, weight: torch.Tensor, bias: torch.Tensor | None):
+        super().__init__()
+        self.weight = nn.Parameter(weight.to(torch.bfloat16), requires_grad=False)
+        self.bias = None if bias is None else nn.Parameter(bias.float(), requires_grad=False)
+        self.in_features, self.out_features = weight.shape[1], weight.shape[0]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = F.linear(x.to(torch.bfloat16), self.weight).float()
+        return y if self.bias is None else y + self.bias
+
+
+class BF16Embedding(nn.Module):
+    """Token embedding kept in bf16 (half the RAM of float32); returns float32 vectors."""
+
+    def __init__(self, weight: torch.Tensor, padding_idx: int | None):
+        super().__init__()
+        self.weight = nn.Parameter(weight.to(torch.bfloat16), requires_grad=False)
+        self.padding_idx = padding_idx
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        return F.embedding(ids, self.weight, self.padding_idx).float()
+
+
+class Int8Linear(nn.Module):
+    """GPU: weights stored in int8 (one scale per output channel), turned back into bf16 for each calculation."""
+
+    def __init__(self, weight: torch.Tensor, bias: torch.Tensor | None):
+        super().__init__()
+        scale = (weight.abs().amax(dim=1, keepdim=True) / 127).clamp(min=1e-12)
+        self.register_buffer("weight_int8", torch.round(weight / scale).clamp(-127, 127).to(torch.int8))
+        self.register_buffer("scale", scale.to(torch.bfloat16))
+        self.register_buffer("bias", None if bias is None else bias.to(torch.bfloat16))
+        self.in_features, self.out_features = weight.shape[1], weight.shape[0]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.linear(x, self.weight_int8.to(x.dtype) * self.scale, self.bias)
+
+
+class HostEmbedding(nn.Module):
+    """GPU: the token table (300 MB) stays in RAM; only the few looked-up rows go to the card."""
+
+    def __init__(self, weight: torch.Tensor, padding_idx: int | None):
+        super().__init__()
+        self._table = weight.to(torch.bfloat16)  # not a buffer: .to("cuda") must not move it
+        self.padding_idx = padding_idx
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        return F.embedding(ids.cpu(), self._table, self.padding_idx).to(ids.device)
+
+
+@contextlib.contextmanager
+def _weights_on_meta():
+    lin_init, emb_init = nn.Linear.__init__, nn.Embedding.__init__
+
+    def linear(self, *a, **kw):  # type: ignore[no-untyped-def]
+        kw["device"] = "meta"
+        lin_init(self, *a, **kw)
+
+    def embedding(self, *a, **kw):  # type: ignore[no-untyped-def]
+        kw["device"] = "meta"
+        emb_init(self, *a, **kw)
+
+    nn.Linear.__init__, nn.Embedding.__init__ = linear, embedding  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        nn.Linear.__init__, nn.Embedding.__init__ = lin_init, emb_init  # type: ignore[method-assign]
+
+
+def trim_memory() -> None:
+    """Return freed heap pages to the OS (glibc keeps them after the per-layer conversions)."""
+    import ctypes
+    import gc
+
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except OSError:
+        pass
+
+
+def generate_lowmem(model, **kwargs):  # type: ignore[no-untyped-def]
+    """Like ``VoxCPM.generate`` but decodes audio in streaming chunks (official generate_streaming),
+    which avoids the large float32 AudioVAE decode of the whole sentence at once."""
+    import numpy as np
+
+    chunks = [c for c in model.generate_streaming(**kwargs)]
+    trim_memory()
+    return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+
+
+class Checkpoint:
+    """Reads one tensor at a time from a .safetensors file through a read-only mapping.
+
+    ``safe_open`` maps the file copy-on-write. Windows reserves memory (RAM + page file) for such a mapping, 4.6 GB here, and when
+    nothing is left PyTorch does not raise an error: the process crashes with an access violation."""
+
+    TYPES = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "I64": torch.int64, "I32": torch.int32}
+
+    def __init__(self, path: Path):
+        self._file = open(path, "rb")  # noqa: SIM115 - closed in __exit__
+        self._map = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
+        n = int.from_bytes(self._map[:8], "little")
+        self._head = json.loads(self._map[8 : 8 + n])
+        self._head.pop("__metadata__", None)
+        self._start = 8 + n
+
+    def __enter__(self) -> Checkpoint:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._map.close()
+        self._file.close()
+
+    def keys(self) -> list[str]:
+        return list(self._head)
+
+    def get_tensor(self, name: str) -> torch.Tensor:
+        h = self._head[name]
+        a, b = (self._start + x for x in h["data_offsets"])
+        return torch.frombuffer(bytearray(self._map[a:b]), dtype=self.TYPES[h["dtype"]]).reshape(h["shape"])
+
+
+def check_memory(need_gb: float) -> None:
+    """Windows only: stop with a clear message when this much memory cannot be reserved (see Checkpoint). It is really reserved for
+    a moment: the page file may still grow, so the free amount Windows reports is too low."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    k = ctypes.WinDLL("kernel32")
+    k.VirtualAlloc.restype = ctypes.c_void_p
+    k.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong, ctypes.c_ulong]
+    k.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+    a = k.VirtualAlloc(None, int(need_gb * 1e9), 0x3000, 0x04)  # MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE
+    if not a:
+        raise MemoryError(f"VoxCPM2 needs about {need_gb:.0f} GB of free memory (RAM and Windows page file). Close other programs and try again.")
+    k.VirtualFree(a, 0, 0x8000)
+
+
+class OnIntelGpu(nn.Module):
+    """Runs the diffusion network on Intel graphics (float32: Iris Xe refuses bf16 and fp16), the rest of the model stays on the CPU.
+    The noise is still drawn on the CPU, so a seed means the same voice on both. If the graphics fail, the CPU takes over for good."""
+
+    def __init__(self, net: nn.Module, log=print):  # type: ignore[no-untyped-def]
+        super().__init__()
+        self.net, self.device, self.log = net.to("xpu"), "xpu", log
+
+    def forward(self, *args: torch.Tensor) -> torch.Tensor:
+        if self.device == "xpu":
+            try:
+                y = self.net(*(a.to("xpu") for a in args)).cpu()
+                if bool(torch.isfinite(y).all()):
+                    return y
+                why = "invalid numbers"
+            except RuntimeError as e:
+                why = str(e)[:200]
+            self.log(f"[lowmem] Intel graphics failed ({why}); the processor continues")
+            self.net, self.device = self.net.to("cpu"), "cpu"
+        return self.net(*args)
+
+
+def _use_intel_gpu(model, cfg, log) -> None:  # type: ignore[no-untyped-def]
+    """Move the diffusion network to Intel graphics and run it once: the very first run compiles for minutes, later ones use the cache."""
+    if not torch.xpu.is_available():
+        log("[lowmem] no usable Intel graphics; the processor does everything")
+        return
+    dec = model.feat_decoder
+    dec.estimator = OnIntelGpu(dec.estimator, log)
+    mu = torch.zeros(1, model.lm_to_dit_proj.out_features + model.res_to_dit_proj.out_features)
+    with torch.random.fork_rng(devices=[]):
+        dec(mu=mu, n_timesteps=3, patch_size=cfg.patch_size, cond=torch.zeros(1, cfg.feat_dim, cfg.patch_size), cfg_value=2.0)
+
+
+def _set(root: nn.Module, name: str, module: nn.Module) -> None:
+    parent, _, child = name.rpartition(".")
+    setattr(root.get_submodule(parent) if parent else root, child, module)
+
+
+def _parts(path: str, max_length: int):  # type: ignore[no-untyped-def]
+    """Config, tokenizer and the audio decoder (float32) of a VoxCPM2 folder."""
+    from transformers import LlamaTokenizerFast
+    from voxcpm.model.voxcpm2 import AudioVAEV2, VoxCPMConfig
+
+    p = Path(path)
+    text = (p / "config.json").read_text(encoding="utf-8")
+    if json.loads(text).get("architecture", "").lower() != "voxcpm2":
+        raise ValueError("low-memory mode supports VoxCPM2 checkpoints only")
+    cfg = VoxCPMConfig.model_validate_json(text)
+    cfg.max_length = min(cfg.max_length, max_length)
+    vcfg = getattr(cfg, "audio_vae_config", None)
+    vae = AudioVAEV2(config=vcfg) if vcfg else AudioVAEV2()
+    sd = torch.load(p / "audiovae.pth", map_location="cpu", weights_only=True)
+    missing, _ = vae.load_state_dict(sd.get("state_dict", sd), strict=False)
+    if missing:
+        raise RuntimeError(f"AudioVAE weights missing: {missing[:5]}")
+    return cfg, LlamaTokenizerFast.from_pretrained(str(p)), vae.float()
+
+
+def _wrap(model):  # type: ignore[no-untyped-def]
+    from voxcpm import VoxCPM
+
+    model = model.eval()
+    for prm in model.parameters():
+        prm.requires_grad_(False)
+    obj = VoxCPM.__new__(VoxCPM)
+    obj.tts_model = model
+    obj.text_normalizer = None
+    obj.denoiser = None
+    return obj
+
+
+def load_model_cuda(path: str, mode: str = "int8-lm", max_length: int = 2048, log=print):  # type: ignore[no-untyped-def]
+    """VoxCPM2 on a 4 GB NVIDIA card: the two language models in int8, everything else in the checkpoint's own bf16, the
+    audio decoder in float32. Tensors go to the card one at a time, so neither RAM nor VRAM ever holds a second copy."""
+    from safetensors import safe_open
+    from voxcpm.model.voxcpm2 import VoxCPM2Model
+
+    if mode not in ("int8-lm", "bf16"):
+        raise ValueError("on the GPU VOXCPM_LOWMEM must be int8-lm or bf16")
+    cfg, tok, vae = _parts(path, max_length)
+    with _weights_on_meta():
+        model = VoxCPM2Model(cfg, tok, vae, None, device="cuda")
+    n_q = n_b = 0
+    with safe_open(str(Path(path) / "model.safetensors"), "pt", device="cpu") as f:
+        keys = set(f.keys())
+        for name, mod in list(model.named_modules()):
+            if name.startswith("audio_vae") or not isinstance(mod, (nn.Embedding, nn.Linear)) or not mod.weight.is_meta:
+                continue
+            w = f.get_tensor(name + ".weight")
+            keys.discard(name + ".weight")
+            if isinstance(mod, nn.Embedding):
+                _set(model, name, HostEmbedding(w.clone(), mod.padding_idx))
+                continue
+            bias = None
+            if mod.bias is not None:
+                bias = f.get_tensor(name + ".bias").cuda()
+                keys.discard(name + ".bias")
+            if mode == "int8-lm" and w.numel() >= QUANT_MIN and name.startswith(QUANT_SCOPES["int8-lm"]):
+                _set(model, name, Int8Linear(w.cuda().float(), bias))
+                n_q += 1
+            else:
+                lin = nn.Linear(mod.in_features, mod.out_features, bias=bias is not None, device="meta")
+                lin.weight = nn.Parameter(w.cuda().to(torch.bfloat16), requires_grad=False)
+                if bias is not None:
+                    lin.bias = nn.Parameter(bias.to(torch.bfloat16), requires_grad=False)
+                _set(model, name, lin)
+                n_b += 1
+        for key in sorted(keys):  # norms and other small tensors
+            mod_name, _, attr = key.rpartition(".")
+            mod = model.get_submodule(mod_name)
+            cur = getattr(mod, attr)
+            t = f.get_tensor(key).to("cuda", torch.bfloat16 if cur.is_floating_point() else cur.dtype)
+            if isinstance(cur, nn.Parameter):
+                setattr(mod, attr, nn.Parameter(t, requires_grad=False))
+            else:
+                mod.register_buffer(attr, t)
+    left = [n for n, t in [*model.named_parameters(), *model.named_buffers()] if t.is_meta]
+    if left:
+        raise RuntimeError(f"low-memory load left tensors unset: {left[:5]}")
+    model.audio_vae = None  # .to(bf16) below is for the rest of the model only
+    model = model.to("cuda", torch.bfloat16)
+    model.audio_vae = vae.to("cuda")
+    torch.cuda.empty_cache()
+    trim_memory()
+    log(f"[lowmem] cuda {mode}: {n_q} int8, {n_b} bf16 linear layers, max_length {cfg.max_length}, "
+        f"{torch.cuda.memory_allocated() / 1e6:.0f} MB on the card")
+    return _wrap(model)
+
+
+def load_model(path: str, mode: str = "int8", max_length: int = 4096, log=print):  # type: ignore[no-untyped-def]
+    """Return an official ``voxcpm.VoxCPM`` object whose ``tts_model`` was loaded with low memory."""
+    from voxcpm.model.voxcpm2 import VoxCPM2Model
+
+    if mode not in QUANT_SCOPES:
+        raise ValueError(f"VOXCPM_LOWMEM must be one of {sorted(QUANT_SCOPES)} (got {mode!r})")
+    intel = os.getenv("VOXCPM_SOUND_DEVICE", "") == "xpu"
+    check_memory(11 if intel else 9.5)  # 7.5 GB measured + 2 GB so that other programs do not crash; also makes the page file grow before loading
+    scopes = QUANT_SCOPES[mode]
+    fp32 = FP32_SCOPES + (("feat_decoder.",) if intel else ())
+    if scopes:
+        # Linux: x86/fbgemm; the Windows CPU build has only onednn
+        torch.backends.quantized.engine = next(x for x in ("x86", "fbgemm", "onednn") if x in torch.backends.quantized.supported_engines)
+    p = Path(path)
+    cfg, tok, vae = _parts(path, max_length)
+    cfg.dtype = "float32"  # activations + KV cache; weights are int8 / bf16 below
+    with _weights_on_meta():
+        model = VoxCPM2Model(cfg, tok, vae, None, device="cpu")
+    model.audio_vae = vae
+    n_q = n_f = n_b = 0
+    with Checkpoint(p / "model.safetensors") as f:
+        keys = set(f.keys())
+        for name, mod in list(model.named_modules()):
+            if name.startswith("audio_vae"):
+                continue
+            if isinstance(mod, nn.Embedding) and mod.weight.is_meta:
+                _set(model, name, BF16Embedding(f.get_tensor(name + ".weight"), mod.padding_idx))
+                keys.discard(name + ".weight")
+            elif isinstance(mod, nn.Linear) and mod.weight.is_meta:
+                w = f.get_tensor(name + ".weight").float()
+                keys.discard(name + ".weight")
+                lin = nn.Linear(mod.in_features, mod.out_features, bias=mod.bias is not None, device="meta")
+                lin.weight = nn.Parameter(w, requires_grad=False)
+                if mod.bias is not None:
+                    lin.bias = nn.Parameter(f.get_tensor(name + ".bias").float(), requires_grad=False)
+                    keys.discard(name + ".bias")
+                if w.numel() >= QUANT_MIN and name.startswith(scopes):
+                    lin.qconfig = torch.ao.quantization.per_channel_dynamic_qconfig
+                    _set(model, name, torch.ao.nn.quantized.dynamic.Linear.from_float(lin))
+                    n_q += 1
+                elif w.numel() >= QUANT_MIN and not name.startswith(fp32):
+                    _set(model, name, BF16Linear(w, lin.bias))
+                    n_b += 1
+                else:
+                    _set(model, name, lin)
+                    n_f += 1
+                del w, lin
+        for key in sorted(keys):  # norms and other small tensors
+            mod_name, _, attr = key.rpartition(".")
+            mod = model.get_submodule(mod_name)
+            cur = getattr(mod, attr)
+            t = f.get_tensor(key).to(torch.float32 if cur.is_floating_point() else cur.dtype)
+            if isinstance(cur, nn.Parameter):
+                setattr(mod, attr, nn.Parameter(t, requires_grad=False))
+            else:
+                mod.register_buffer(attr, t)
+    left = [n for n, t in [*model.named_parameters(), *model.named_buffers()] if t.is_meta]
+    if left:
+        raise RuntimeError(f"low-memory load left tensors unset: {left[:5]}")
+    if intel:
+        _use_intel_gpu(model, cfg, log)
+    trim_memory()
+    log(f"[lowmem] {mode}: {n_q} int8, {n_b} bf16, {n_f} float32 linear layers, max_length {cfg.max_length}")
+    return _wrap(model)
+
+
+if __name__ == "__main__":  # python lowmem.py /data/models/VoxCPM2 [int8|int8-lm]
+    import time
+
+    import psutil
+
+    t = time.time()
+    m = load_model(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "int8-lm")
+    print(f"loaded in {time.time() - t:.1f} s, RSS {psutil.Process().memory_info().rss / 1e6:.0f} MB", flush=True)
+    t = time.time()
+    wav = generate_lowmem(m, text="Hello, this is a low memory test.", inference_timesteps=10)
+    sr = m.tts_model.sample_rate
+    print(f"generated {len(wav) / sr:.2f} s audio in {time.time() - t:.1f} s, RSS {psutil.Process().memory_info().rss / 1e6:.0f} MB")

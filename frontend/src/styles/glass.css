@@ -1,0 +1,422 @@
+/* Solid glass: frosted surfaces that stay opaque enough to read small Khmer text. Loaded last. This file and tokens.css are the only
+   places for gradients, blur and shadows (tests/unit/design.test.mjs). Blur is used only on layers that float over moving content
+   and on the one large app panel: more blurred cards would cost time on small graphics chips. */
+body {
+  background: transparent; /* html keeps the page colour; the backdrop lies between the two */
+}
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--bg) url("../assets/backdrop-dark.webp") center / cover;
+}
+:root[data-theme="light"] body::before {
+  background-image: url("../assets/backdrop-light.webp");
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root:root body::before {
+    background-image: none;
+  }
+}
+option,
+optgroup {
+  background: var(--solid);
+  color: var(--text);
+}
+
+/* cards: a light upper edge, like the rim of a pane */
+.card,
+.kpi,
+.quick a,
+.stat,
+.model,
+.mode-card,
+.project-row,
+.launcher,
+.rs-center,
+.tg-status,
+.mini-system,
+.ed-job,
+.ed-bin,
+.ed-view,
+.ed-side,
+.ed-time {
+  box-shadow: inset 0 1px 0 var(--shine);
+}
+.card .stat {
+  box-shadow: none;
+}
+
+/* bars: the blur sits on ::before, otherwise the menus inside them could not blur the page themselves */
+.topbar,
+.sidebar {
+  background: none;
+}
+.topbar::before,
+.sidebar::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--glass-bar);
+}
+.topbar::before,
+.sidebar::before {
+  border-radius: inherit;
+  backdrop-filter: blur(24px) saturate(1.5);
+  box-shadow:
+    inset 0 1px 0 var(--shine),
+    0 8px 28px var(--shade);
+}
+
+/* the frame floats: side menu and top bar are panes of their own */
+.topbar {
+  top: var(--gap-w);
+  margin: var(--gap-w) 20px 0;
+  padding: 0 10px 0 16px;
+  height: 54px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+}
+@media (min-width: 1025px) {
+  .sidebar {
+    top: var(--gap-w);
+    height: calc(100vh - 2 * var(--gap-w));
+    margin: var(--gap-w) 0 var(--gap-w) var(--gap-w);
+    border: 1px solid var(--line);
+    border-radius: 22px;
+  }
+  .shell.collapsed {
+    --side-w: 80px;
+  }
+}
+@media (max-width: 720px) {
+  .topbar {
+    top: 0;
+    margin: 0;
+    height: var(--top-h);
+    border-width: 0 0 1px;
+    border-radius: 0;
+  }
+}
+.side-brand,
+.side-foot,
+.mini-system {
+  border-color: transparent;
+}
+.sidebar nav a {
+  color: var(--text);
+}
+.sidebar nav a.active {
+  background: var(--panel-2);
+  color: var(--text);
+}
+.collapsed .sidebar nav a.active .app-icon {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+}
+
+/* collapsed: every tool fits above the expand button, also in a low window */
+@media (min-width: 1025px) {
+  .collapsed .sidebar nav a {
+    min-height: clamp(19px, 2.9vh, 35px);
+  }
+  .collapsed .sidebar nav a .app-icon {
+    width: clamp(18px, 2.7vh, 26px);
+    height: clamp(18px, 2.7vh, 26px);
+  }
+}
+@media (min-width: 1025px) and (max-height: 700px) {
+  .collapsed .sidebar nav {
+    overflow: hidden auto;
+  }
+}
+/* tabs of a page: a segmented control instead of an underline */
+.subnav {
+  align-self: flex-start;
+  max-width: calc(100% - 40px);
+  margin: 14px 20px 0;
+  padding: 4px;
+  gap: 2px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+.subnav a {
+  padding: 6px 13px;
+  border: 0;
+  border-radius: 10px;
+}
+.subnav a[aria-current] {
+  background: var(--panel);
+  box-shadow: 0 1px 4px var(--shade);
+}
+
+/* app icons */
+.app-icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  border-radius: 24%;
+  color: #ffffff;
+  background: linear-gradient(180deg, var(--from), var(--to));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 32%),
+    0 1px 3px var(--shade);
+}
+.app-icon svg,
+.sidebar nav a .app-icon svg {
+  width: 58%;
+  height: 58%;
+}
+.app-icon.violet { --from: #9061f9; --to: #6425d8; }
+.app-icon.indigo { --from: #6d7bf7; --to: #3d3fd0; }
+.app-icon.blue { --from: #3b9bf8; --to: #1660dc; }
+.app-icon.teal { --from: #1ba8ad; --to: #0b7480; }
+.app-icon.green { --from: #2aa75a; --to: #14783d; }
+.app-icon.amber { --from: #d98a0b; --to: #ac5a05; }
+.app-icon.orange { --from: #f2711d; --to: #c9420c; }
+.app-icon.red { --from: #f4535c; --to: #cc2138; }
+.app-icon.pink { --from: #ee52a0; --to: #c02076; }
+.app-icon.gray { --from: #86868f; --to: #55555f; }
+.app-icon.ink { --from: #4b4a57; --to: #1e1d27; }
+.kpi-icon {
+  border-radius: 24%;
+  background: linear-gradient(180deg, #9061f9, #6425d8);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 32%);
+}
+.kpi.blue .kpi-icon {
+  background: linear-gradient(180deg, #3b9bf8, #1660dc);
+}
+.kpi.ok .kpi-icon {
+  background: linear-gradient(180deg, #2aa75a, #14783d);
+}
+.kpi.warn .kpi-icon {
+  background: linear-gradient(180deg, #d98a0b, #ac5a05);
+}
+
+/* all tools in one pane */
+.launcher {
+  border: 1px solid var(--line);
+  border-radius: 26px;
+  background: var(--glass-bar);
+  backdrop-filter: blur(28px) saturate(1.4);
+  padding: 6px 20px 18px;
+}
+.launcher-find {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.launcher-find svg {
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+.launcher-find input {
+  flex: 1;
+  min-width: 0;
+  height: 56px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  font-size: 1.4rem;
+}
+.launcher-find input:focus-visible {
+  outline: none;
+}
+.launcher-find:focus-within {
+  border-bottom-color: var(--accent-text);
+}
+.launcher-groups {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.launcher-groups button {
+  min-height: 32px;
+  padding: 3px 10px;
+  justify-content: center;
+  border: 0;
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-weight: 500;
+}
+.launcher-groups button[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.launcher-apps {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 8px 4px;
+  padding-top: 14px;
+}
+.launcher-apps a {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 4px;
+  border-radius: 16px;
+  color: var(--text);
+  text-align: center;
+  text-decoration: none;
+  font-size: 0.86rem;
+  line-height: 1.35;
+}
+.launcher-apps .app-icon {
+  width: 60px;
+  height: 60px;
+  transition: transform 160ms var(--ease-out);
+}
+.launcher-apps a:active .app-icon {
+  transform: scale(0.94);
+}
+@media (hover: hover) and (pointer: fine) {
+  .launcher-apps a:hover {
+    background: var(--panel-2);
+  }
+}
+@media (max-width: 720px) {
+  .launcher {
+    padding: 2px 12px 12px;
+  }
+  .launcher-groups {
+    display: flex;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .launcher-groups button {
+    flex-shrink: 0;
+  }
+  .launcher-apps {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .launcher-apps a {
+    font-size: 0.75rem;
+    overflow-wrap: anywhere;
+  }
+  .launcher-apps .app-icon {
+    width: 52px;
+    height: 52px;
+  }
+  .subnav {
+    max-width: calc(100% - 16px);
+    margin: 10px 8px 0;
+  }
+}
+
+/* floating layers */
+.popover,
+.modal,
+.toast,
+.as-panel,
+.rs-run,
+.skip:focus,
+.tl-headrow,
+.collapsed .sidebar nav a:hover::after,
+.collapsed .sidebar nav a:focus-visible::after {
+  background: var(--glass);
+}
+.popover,
+.toast,
+.as-panel,
+.rs-run {
+  backdrop-filter: blur(18px) saturate(1.3);
+}
+.popover,
+.modal,
+.toast,
+.as-panel {
+  box-shadow:
+    inset 0 1px 0 var(--shine),
+    0 16px 40px var(--shade);
+}
+.rs-run {
+  box-shadow:
+    inset 0 1px 0 var(--shine),
+    0 6px 22px var(--shade);
+}
+.modal-backdrop {
+  backdrop-filter: blur(6px);
+}
+@media (max-width: 1024px) {
+  .sidebar::before {
+    background: var(--glass);
+    backdrop-filter: blur(18px) saturate(1.3);
+  }
+  .sidebar {
+    transition:
+      transform 200ms var(--ease-out),
+      visibility 0s 200ms;
+  }
+  .sidebar.open {
+    transition: transform 250ms var(--ease-drawer);
+  }
+}
+
+/* layers arrive from where they belong; leaving is instant. Search (Ctrl+K) does not move: it is used all the time. */
+.modal {
+  transition:
+    transform 200ms var(--ease-out),
+    opacity 200ms var(--ease-out);
+}
+.modal-backdrop {
+  transition: opacity 160ms ease;
+}
+.dropdown .popover {
+  transform-origin: top right;
+  transition:
+    transform 150ms var(--ease-out),
+    opacity 150ms var(--ease-out);
+}
+.dropdown .popover.left {
+  transform-origin: top left;
+}
+.toast {
+  transition:
+    transform 400ms ease,
+    opacity 400ms ease;
+}
+.page {
+  transition: opacity 180ms ease;
+}
+@starting-style {
+  .page {
+    opacity: 0;
+  }
+  .modal,
+  .dropdown .popover {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+  .modal-backdrop {
+    opacity: 0;
+  }
+  .toast {
+    opacity: 0;
+    transform: translateY(100%);
+  }
+}
+.dropzone.over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+/* a spinner that stands still looks like a crash: without motion it fades instead */
+@media (prefers-reduced-motion: reduce) {
+  .spinner.spinner {
+    animation: pulse 1.2s ease-in-out infinite alternate !important;
+  }
+}

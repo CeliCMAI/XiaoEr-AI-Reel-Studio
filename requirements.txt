@@ -1,0 +1,27 @@
+# Runtime dependencies (pinned). Python 3.12+.
+fastapi==0.165.1
+uvicorn==0.55.0
+python-multipart==0.0.34
+pydantic==2.14.4
+httpx==0.29.0
+edge-tts==7.4.2
+pillow==13.0.0
+numpy==2.5.5
+# 4.x keeps the bundled Haar face cascades used for optional subject tracking
+opencv-python-headless==4.14.0.94
+# Encrypts OAuth tokens and API keys entered in the UI (Fernet, key in data/secret.key)
+cryptography==51.0.1
+# IANA time zones on Windows / slim images (scheduler runs in Asia/Phnom_Penh)
+tzdata==2026.6
+# Free AI video through public Hugging Face Spaces (official Gradio client, Apache-2.0)
+gradio_client==2.7.2
+# Local CPU text-to-speech (GPL-3.0; voices downloaded on request, licence per voice)
+piper-tts==1.9.0
+# Offline Khmer voice "Bopha" (MIT code; the voice is CC BY-SA 4.0, downloaded on request)
+kh-tts==0.1.2
+kh-phonemizer==0.2.3
+# Official Kaggle CLI for the experimental Kaggle notebook provider (Apache-2.0); 2.2.5 imports six without declaring it
+kaggle==2.2.5
+six==1.17.0
+yt-dlp==2026.12.6  # video link import (Unlicense); platform links only, no cookies/logins
+psutil==7.2.2  # memory readings on Windows
